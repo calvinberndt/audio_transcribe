@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
+
+# Local runtime artifacts
+logs/
+output/
+*.pid
+
+# Local model weights and caches
+models/
+
+# Vendored/source clones for local builds
+.vendor/
