@@ -7,19 +7,21 @@ from pathlib import Path
 from dotenv import load_dotenv
 from huggingface_hub import snapshot_download
 
+from transcriber.config import get_local_model_path, get_model_id
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download Voxtral model weights from Hugging Face."
+        description="Download Qwen3-ASR model weights from Hugging Face."
     )
     parser.add_argument(
         "--repo-id",
-        default=os.getenv("VOXTRAL_MODEL_ID", "mistralai/Voxtral-Mini-4B-Realtime-2602"),
+        default=get_model_id(),
         help="Hugging Face model repo id.",
     )
     parser.add_argument(
         "--local-dir",
-        default=os.getenv("VOXTRAL_LOCAL_PATH", "models/Voxtral-Mini-4B-Realtime-2602"),
+        default=get_local_model_path(),
         help="Local output folder for model files.",
     )
     parser.add_argument(
@@ -62,3 +64,4 @@ def main() -> None:
         force_download=args.force,
     )
     print(f"Done. Model available at: {path}")
+

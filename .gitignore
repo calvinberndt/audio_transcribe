@@ -21,7 +21,7 @@ output/
 *.pid
 
 # Local model weights and caches
-models/
+/models/
 
 # Vendored/source clones for local builds
 .vendor/

@@ -1,83 +1,194 @@
 from __future__ import annotations
 
-import asyncio
-import base64
-import json
-
-import websockets
-
-from transcriber.audio.file_input import audio_file_to_pcm16
-from transcriber.config import get_auth_headers, get_server_url
+from dataclasses import asdict, dataclass
+from typing import Any
 
 
-async def transcribe_audio_file(
+@dataclass
+class TranscriptResult:
+    audio: str
+    language: str
+    text: str
+    time_stamps: list[dict[str, Any]] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _get_torch_dtype(dtype: str, device_map: str):
+    import torch
+
+    normalized = dtype.lower()
+    if normalized == "auto":
+        if device_map.startswith("cuda"):
+            return torch.bfloat16
+        if device_map == "mps":
+            return torch.float16
+        return torch.float32
+
+    mapping = {
+        "float32": torch.float32,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+    }
+    if normalized not in mapping:
+        raise ValueError(f"Unsupported dtype: {dtype}")
+    return mapping[normalized]
+
+
+def _resolve_device_map(device: str) -> str:
+    import torch
+
+    normalized = device.lower()
+    if normalized == "auto":
+        if torch.cuda.is_available():
+            return "cuda:0"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if normalized == "cuda":
+        return "cuda:0"
+    if normalized in {"cuda:0", "mps", "cpu"}:
+        return normalized
+    raise ValueError(f"Unsupported device value: {device}")
+
+
+def _normalize_languages(audio_count: int, languages: list[str] | None) -> str | list[str] | None:
+    if not languages:
+        return None
+    if len(languages) == 1:
+        return languages[0] if audio_count == 1 else [languages[0]] * audio_count
+    if len(languages) != audio_count:
+        raise ValueError("Number of --language values must be 1 or match number of audio files.")
+    return languages
+
+
+def transcribe_transformers(
     *,
-    audio_path: str,
-    model: str,
-    sample_rate: int,
-    chunk_bytes: int,
-    realtime: bool,
-    server_url: str | None,
-) -> str:
-    target_url = get_server_url(server_url)
-    headers = get_auth_headers()
+    model_id: str,
+    audio_paths: list[str],
+    languages: list[str] | None,
+    device: str,
+    dtype: str,
+    max_inference_batch_size: int,
+    max_new_tokens: int,
+    return_time_stamps: bool,
+    forced_aligner_model: str | None,
+) -> list[TranscriptResult]:
+    try:
+        from qwen_asr import Qwen3ASRModel
+    except ImportError as exc:
+        raise RuntimeError("qwen-asr is not installed. Run `uv sync` first.") from exc
 
-    audio_bytes = audio_file_to_pcm16(audio_path, sample_rate)
-    print(f"Loaded {len(audio_bytes)} bytes of PCM16 audio from {audio_path}")
-    print(f"Connecting to {target_url}")
+    device_map = _resolve_device_map(device)
+    torch_dtype = _get_torch_dtype(dtype, device_map)
+    language_arg = _normalize_languages(len(audio_paths), languages)
 
-    async with websockets.connect(
-        target_url,
-        additional_headers=headers,
-        max_size=None,
-    ) as ws:
-        first_event = json.loads(await ws.recv())
-        if first_event.get("type") != "session.created":
-            raise RuntimeError(f"Unexpected first event: {first_event}")
-
-        await ws.send(json.dumps({"type": "session.update", "model": model}))
-        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-
-        for start in range(0, len(audio_bytes), chunk_bytes):
-            chunk = audio_bytes[start : start + chunk_bytes]
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(chunk).decode("utf-8"),
-                    }
-                )
+    init_kwargs: dict[str, Any] = {
+        "dtype": torch_dtype,
+        "device_map": device_map,
+        "max_inference_batch_size": max_inference_batch_size,
+        "max_new_tokens": max_new_tokens,
+    }
+    if return_time_stamps:
+        if not forced_aligner_model:
+            raise ValueError(
+                "Timestamps require a forced aligner model. Set QWEN_ASR_FORCED_ALIGNER_MODEL "
+                "or pass --forced-aligner-model."
             )
+        init_kwargs["forced_aligner"] = forced_aligner_model
+        init_kwargs["forced_aligner_kwargs"] = {
+            "dtype": torch_dtype,
+            "device_map": device_map,
+        }
 
-            if realtime:
-                seconds = len(chunk) / (2 * sample_rate)
-                await asyncio.sleep(seconds)
+    model = Qwen3ASRModel.from_pretrained(model_id, **init_kwargs)
 
-        await ws.send(json.dumps({"type": "input_audio_buffer.commit", "final": True}))
+    audio_arg: str | list[str]
+    if len(audio_paths) == 1:
+        audio_arg = audio_paths[0]
+    else:
+        audio_arg = audio_paths
 
-        parts: list[str] = []
-        final_text = ""
-        print("Transcription:", end=" ", flush=True)
+    raw_results = model.transcribe(
+        audio=audio_arg,
+        language=language_arg,
+        return_time_stamps=return_time_stamps,
+    )
 
-        while True:
-            event = json.loads(await ws.recv())
-            event_type = event.get("type")
+    results: list[TranscriptResult] = []
+    for idx, item in enumerate(raw_results):
+        stamps = getattr(item, "time_stamps", None)
+        results.append(
+            TranscriptResult(
+                audio=audio_paths[idx],
+                language=str(getattr(item, "language", "")),
+                text=str(getattr(item, "text", "")),
+                time_stamps=stamps,
+            )
+        )
+    return results
 
-            if event_type == "transcription.delta":
-                delta = event.get("delta", "")
-                parts.append(delta)
-                print(delta, end="", flush=True)
-            elif event_type == "transcription.done":
-                final_text = event.get("text", "")
-                if final_text and not parts:
-                    print(final_text, end="", flush=True)
-                print()
-                break
-            elif event_type == "error":
-                message = event.get("error", "unknown error")
-                raise RuntimeError(f"Server error: {message}")
 
-        if not final_text:
-            final_text = "".join(parts).strip()
+def transcribe_vllm_backend(
+    *,
+    model_id: str,
+    audio_paths: list[str],
+    languages: list[str] | None,
+    max_inference_batch_size: int,
+    max_new_tokens: int,
+    gpu_memory_utilization: float,
+    return_time_stamps: bool,
+    forced_aligner_model: str | None,
+    device: str,
+    dtype: str,
+) -> list[TranscriptResult]:
+    try:
+        from qwen_asr import Qwen3ASRModel
+    except ImportError as exc:
+        raise RuntimeError("qwen-asr is not installed. Run `uv sync` first.") from exc
 
-        return final_text
+    # vLLM backend is primarily designed for CUDA inference.
+    _ = _resolve_device_map(device)
+    torch_dtype = _get_torch_dtype(dtype, "cuda:0")
+    language_arg = _normalize_languages(len(audio_paths), languages)
+
+    init_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "max_inference_batch_size": max_inference_batch_size,
+        "max_new_tokens": max_new_tokens,
+    }
+    if return_time_stamps and forced_aligner_model:
+        init_kwargs["forced_aligner"] = forced_aligner_model
+        init_kwargs["forced_aligner_kwargs"] = {
+            "dtype": torch_dtype,
+            "device_map": "cuda:0",
+        }
+
+    model = Qwen3ASRModel.LLM(**init_kwargs)
+
+    audio_arg: str | list[str]
+    if len(audio_paths) == 1:
+        audio_arg = audio_paths[0]
+    else:
+        audio_arg = audio_paths
+
+    raw_results = model.transcribe(
+        audio=audio_arg,
+        language=language_arg,
+        return_time_stamps=return_time_stamps,
+    )
+
+    results: list[TranscriptResult] = []
+    for idx, item in enumerate(raw_results):
+        stamps = getattr(item, "time_stamps", None)
+        results.append(
+            TranscriptResult(
+                audio=audio_paths[idx],
+                language=str(getattr(item, "language", "")),
+                text=str(getattr(item, "text", "")),
+                time_stamps=stamps,
+            )
+        )
+    return results
